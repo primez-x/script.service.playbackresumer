@@ -1,4 +1,4 @@
-from random import randint
+import random
 
 from bossanova808.logger import Logger
 from bossanova808.notify import Notify
@@ -12,213 +12,322 @@ import time
 import os
 import xbmc
 
+# Wait this long after the last seek before saving, so a burst of seeks is saved once
+SEEK_DEBOUNCE_SECONDS = 1.5
+# After a normal end, wait up to this long for a next item to start before clearing the resume point
+END_SETTLE_SECONDS = 3.0
+END_POLL_SECONDS = 0.1
+# Longest main loop wait - also the most a callback's newly scheduled work can be delayed by
+IDLE_WAIT_SECONDS = 1.0
+PVR_READY_TIMEOUT_SECONDS = 20
+# JSON-RPC error code Kodi returns when Kodi rejects a Set*Details call outright
+JSONRPC_INVALID_PARAMS = -32602
+# Non-library streams with these schemes are transient - storing a resume point for them only bloats MyVideos*.db
+TRANSIENT_SCHEMES = ('http://', 'https://', 'rtsp://', 'rtmp://', 'udp://', 'rtp://', 'mms://', 'plugin://', 'upnp://')
+
 
 class KodiPlayer(xbmc.Player):
     """
-    This class represents/monitors the Kodi video player
+    This class represents/monitors the Kodi video player.
+
+    The callbacks only record state transitions; playback_resumer.run() calls run_scheduled_work()
+    to do the actual saving, so no callback ever blocks (or nests other callbacks inside the callback).
     """
-
-    # noinspection PyUnusedLocal
-    def __init__(self, *_args):
-        """
-        Initialize the KodiPlayer instance and bind it to xbmc.Player.
-        
-        Parameters:
-            *_args: Optional positional arguments accepted for compatibility; any values passed are ignored.
-        """
-        xbmc.Player.__init__(self)
-        Logger.debug('KodiPlayer __init__')
-
-    def onPlayBackPaused(self):
-        Logger.info('onPlayBackPaused')
-        Store.paused_time = time.time()
-        Logger.info(f'Playback paused at: {Store.paused_time}')
-
-    def onPlayBackEnded(self):  # video ended normally (user didn't stop it)
-        Logger.info("onPlayBackEnded")
-        self.update_resume_point(-1)
-        self.autoplay_random_if_enabled()
-
-    def onPlayBackStopped(self):
-        """
-        Handle the playback-stopped event and mark the current resume point as managed by Kodi.
-        
-        When playback stops, record a sentinel resume value indicating that Kodi should retain or handle the resume point (internal sentinel -2).
-        """
-        Logger.info("onPlayBackStopped")
-        self.update_resume_point(-2)
-
-    def onPlayBackSeek(self, time_to_seek, seek_offset):
-        """
-        Handle a user-initiated seek during playback and update the stored resume point.
-        
-        When a seek occurs, attempt to record the current playback time as the resume point.
-        If reading the current playback time raises a RuntimeError (e.g., seeked past the end),
-        clear the stored resume point.
-        
-        Parameters:
-            time_to_seek (float): The target time position of the seek (seconds).
-            seek_offset (float): The relative offset of the seek from the previous position (seconds).
-        """
-        Logger.info(f'onPlayBackSeek time {time_to_seek}, seekOffset {seek_offset}')
-        try:
-            self.update_resume_point(self.getTime())
-        except RuntimeError:
-            Logger.warning("Could not get playing time - seeked past end?  Clearing resume point.")
-            self.update_resume_point(0)
-
-    def onPlayBackSeekChapter(self, chapter):
-        Logger.info(f'onPlayBackSeekChapter chapter: {chapter}')
-        try:
-            self.update_resume_point(self.getTime())
-        except RuntimeError:
-            Logger.warning("Could not get playing time - seeked past end?  Clearing resume point.")
-            self.update_resume_point(0)
 
     def onAVStarted(self):
         Logger.info("onAVStarted")
-
-        # Clean up - get rid of any data about any files previously played
-        Store.clear_old_play_details()
+        Store.playback_generation += 1
+        # Whatever was tracked before has finished
+        Store.reset_session()
 
         if not self.isPlayingVideo():
-            Logger.info("Not playing a video - skipping" + (f": {self.getPlayingFile()}" if self.isPlaying() else ""))
+            Logger.info(f"Not playing a video - skipping: {self._playing_file()}")
             return
 
-        xbmc.sleep(1500)  # give it a bit to start playing and let the stopped method finish
-
-        file = self.getPlayingFile()
+        file = self._playing_file()
+        if not file:
+            Logger.info("Playback stopped before the playback could be tracked - skipping")
+            return
         if Store.is_excluded(file):
             Logger.info("Skipping excluded filepath: " + file)
             return
 
-        Store.current_playback = Playback()
-        Store.current_playback.update_playback_details(file, self.getPlayingItem())
-        Logger.info(f'Kodi type: {Store.current_playback.type}, dbid: {Store.current_playback.dbid}')
+        # A new video is tracked - the previous video's startup-resume record is now obsolete
+        if Store.resume_on_startup:
+            Store.clear_old_play_details()
 
-        while self.isPlaying() and not Store.kodi_event_monitor.abortRequested():
+        playback = Playback()
+        try:
+            playback.update_playback_details(file, self.getPlayingItem())
+        except RuntimeError:
+            Logger.info("Playback stopped before the playback could be tracked - skipping")
+            return
+        Store.current_playback = playback
+        Logger.info(f'Kodi type: {playback.type}, source: {playback.source}, dbid: {playback.dbid}')
+        # First save (or live TV's only save) on the next main loop tick
+        Store.next_save_at = time.monotonic()
 
-            try:
-                self.update_resume_point(self.getTime())
-            except RuntimeError:
-                Logger.error('Could not get current playback time from player')
+    def onPlayBackPaused(self):
+        Logger.info('onPlayBackPaused')
+        Store.playback_generation += 1
+        Store.is_paused = True
+        # Flush the paused position once - no further saves until playback resumes
+        if Store.current_playback:
+            Store.next_save_at = time.monotonic()
 
-            for i in range(0, Store.save_interval_seconds):
-                # Shutting down or not playing video anymore...stop handling playback
-                if Store.kodi_event_monitor.abortRequested() or not self.isPlaying():
-                    return
-                # Otherwise sleep 1 second & loop
-                xbmc.sleep(1000)
+    def onPlayBackResumed(self):
+        Logger.info('onPlayBackResumed')
+        Store.playback_generation += 1
+        Store.is_paused = False
+        if Store.current_playback:
+            Store.next_save_at = time.monotonic() + Store.save_interval_seconds
 
-    def update_resume_point(self, seconds):
+    def onPlayBackEnded(self):  # video ended normally (user didn't stop it)
+        Logger.info("onPlayBackEnded")
+        Store.playback_generation += 1
+        # The main loop clears the resume point and autoplays (see _finish_ended_playback)
+        Store.pending_end = (Store.current_playback, Store.db_sync_disabled, time.monotonic() + END_SETTLE_SECONDS)
+        Store.reset_session()
+
+    def onPlayBackStopped(self):
         """
-        This is where the work is done - stores a new resume point in the Kodi library for the currently playing file
+        Stopped normally - Kodi persists the native resume point itself, so just forget the playback.
+        The stored playback (for resume on startup) is kept, as Kodi may be shutting down.
+        """
+        Logger.info("onPlayBackStopped")
+        Store.playback_generation += 1
+        Store.reset_session()
 
-        :param seconds: target resume time in seconds.
-                         Special values:
-                           -2 -> stopped normally, let Kodi persist native resume (no-op here)
-                           -1 -> end-of-file, clear resume point (sends 0)
-                            0 -> explicit clear resume point
-        :param: Store.current_playback.dbid: the Kodi library id of the currently playing file, if any
+    def onPlayBackError(self):
+        Logger.info("onPlayBackError")
+        Store.playback_generation += 1
+        Store.reset_session()
+
+    def onPlayBackSeek(self, time_to_seek, seek_offset):
+        """
+        Handle a user-initiated seek: save the new position once the seek burst settles.
+
+        Parameters:
+            time_to_seek (float): The target time position of the seek (milliseconds).
+            seek_offset (float): The relative offset of the seek from the previous position (milliseconds).
+        """
+        Logger.info(f'onPlayBackSeek time {time_to_seek}, seekOffset {seek_offset}')
+        self._schedule_seek_save()
+
+    def onPlayBackSeekChapter(self, chapter):
+        Logger.info(f'onPlayBackSeekChapter chapter: {chapter}')
+        self._schedule_seek_save()
+
+    def onPlayBackSpeedChanged(self, speed):
+        # Fast forward/rewind moves the position without a seek event - re-check the position like a seek
+        Logger.info(f'onPlayBackSpeedChanged speed: {speed}')
+        self._schedule_seek_save()
+
+    @staticmethod
+    def _schedule_seek_save():
+        Store.playback_generation += 1
+        if Store.current_playback:
+            Store.seek_deadline = time.monotonic() + SEEK_DEBOUNCE_SECONDS
+
+    def _playing_file(self):
+        try:
+            return self.getPlayingFile()
+        except RuntimeError:
+            return ''
+
+    def run_scheduled_work(self):
+        """
+        Do whatever saving/clearing is due. Called from the service's main loop.
+
+        :return: how long (seconds) the main loop may wait before calling this again
+        """
+        now = time.monotonic()
+
+        if Store.pending_end and not self._finish_ended_playback(now):
+            return END_POLL_SECONDS
+
+        if Store.seek_deadline is not None and now >= Store.seek_deadline:
+            Store.seek_deadline = None
+            self._save_position(after_seek=True)
+
+        if Store.next_save_at is not None and now >= Store.next_save_at:
+            Store.next_save_at = None
+            self._save_position(after_seek=False)
+
+        timeout = IDLE_WAIT_SECONDS
+        for deadline in (Store.seek_deadline, Store.next_save_at):
+            if deadline is not None:
+                timeout = min(timeout, deadline - now)
+        return max(timeout, END_POLL_SECONDS)
+
+    def _finish_ended_playback(self, now):
+        """
+        Clear the resume point of a playback that ended normally, then autoplay a random video if enabled.
+        Waits (up to END_SETTLE_SECONDS) for a next item to start or for Kodi to shut down first.
+
+        :return: True when the pending end is finished, False to poll again shortly
+        """
+        playback, db_sync_disabled, deadline = Store.pending_end
+        if Store.kodi_event_monitor.abortRequested():
+            Logger.info("Kodi is shutting down, so Kodi will save resume point")
+            Store.pending_end = None
+            return True
+        if now < deadline and not self.isPlaying():
+            return False
+
+        Store.pending_end = None
+        # Only rewrite the stored playback if no newer video session has taken the stored playback over
+        self.update_resume_point(0, playback,
+                                 write_tracker=Store.current_playback is None,
+                                 sync_db=not db_sync_disabled)
+        self.autoplay_random_if_enabled()
+        return True
+
+    def _save_position(self, after_seek):
+        """
+        Save the current playback position, skipping anything that would not change the stored data,
+        and schedule the next periodic save.
+
+        :param after_seek: True when saving after a (debounced) seek or speed change
+        """
+        playback = Store.current_playback
+        if not playback:
+            return
+        generation = Store.playback_generation
+        now = time.monotonic()
+        live = playback.source == "pvr_live"
+
+        if not self.isPlaying():
+            return
+        try:
+            seconds = int(self.getTime())
+        except RuntimeError:
+            if after_seek:
+                Logger.warning("Could not get playing time - seeked past end?  Clearing resume point.")
+                self.update_resume_point(0, playback, sync_db=not Store.db_sync_disabled)
+            else:
+                Logger.debug('Could not get current playback time from player')
+                if not Store.is_paused and not live:
+                    Store.next_save_at = now + Store.save_interval_seconds
+            return
+
+        # A callback changed the playback state meanwhile - that callback has (re)scheduled whatever is needed
+        if generation != Store.playback_generation or playback is not Store.current_playback:
+            return
+
+        # Live TV has no meaningful position - store the channel once, when the channel starts
+        if live:
+            if Store.resume_on_startup and Store.last_saved_seconds is None:
+                self.update_resume_point(seconds, playback)
+            return
+
+        # Nothing would be stored at all (until a setting change calls Store.request_save_now())
+        if not Store.resume_on_startup and (Store.db_sync_disabled or not self._can_sync_db(playback)):
+            return
+
+        total = playback.totaltime
+        past_end = bool(total) and int((seconds * 100) / total) > (100 - Store.ignore_percent_at_end)
+        before_start = seconds < Store.ignore_seconds_at_start
+
+        if seconds != Store.last_saved_seconds and (after_seek or not before_start):
+            self.update_resume_point(seconds, playback, sync_db=not Store.db_sync_disabled)
+
+        if Store.is_paused or past_end:
+            # Paused: the position will not change until resumed/seeked.
+            # Past ignorepercentatend: nothing is saved until a seek back.
+            return
+        if before_start:
+            Store.next_save_at = now + (Store.ignore_seconds_at_start - seconds)
+        else:
+            Store.next_save_at = now + Store.save_interval_seconds
+
+    @staticmethod
+    def _can_sync_db(playback):
+        """
+        Whether a resume point for this playback can be stored in the Kodi video database
+        """
+        # Neither PVR source accepts a library/file resume point via JSON-RPC - Files.SetFileDetails
+        # rejects pvr:// paths outright ("Invalid params"), and there's no VideoLibrary.SetXDetails
+        # equivalent for PVR recordings. Our own tracker file is what resume_if_was_playing()
+        # actually uses for them.
+        if playback.source in ("pvr_live", "pvr_recording"):
+            return False
+        # Non-library streams are transient - a Files.SetFileDetails row for them is never used again
+        if not playback.dbid and (playback.file or '').lower().startswith(TRANSIENT_SCHEMES):
+            return False
+        return True
+
+    def update_resume_point(self, seconds, playback, write_tracker=True, sync_db=True):
+        """
+        This is where the work is done - stores a new resume point for a playback, in our own tracker
+        file (for resume on startup) and in the Kodi library
+
+        :param seconds: target resume time in seconds, 0 to clear the resume point
+        :param playback: the Playback to store the resume point for
+        :param write_tracker: False to leave the stored playback (playback.json) alone
+        :param sync_db: False to skip the Kodi video database
         :return: None
         """
 
         # cast to int just to be sure
         seconds = int(seconds)
 
-        playback = Store.current_playback
-
         # short circuit if we haven't got a record of the file that is currently playing
         if not playback or not playback.file:
-            Logger.info("No current playback recorded - therefore not setting resume point")
+            Logger.debug("No current playback recorded - therefore not setting resume point")
             return
-
-        # -1 indicates that the video has stopped playing
-        if seconds < 0:
-
-            # check if Kodi is actually shutting down
-            # (abortRequested happens slightly after onPlayBackStopped, hence the sleep/wait/check)
-            for i in range(0, 30):
-
-                if Store.kodi_event_monitor.abortRequested():
-                    Logger.info("Kodi is shutting down, so Kodi will save resume point")
-                    # Kodi is shutting down while playing a video.
-                    return
-
-                if self.isPlaying():
-                    # a new video has started playing. Kodi is not actually shutting down
-                    break
-
-                xbmc.sleep(100)
 
         # Short circuit if current time < Kodi's ignoresecondsatstart setting - doesn't apply to
         # live TV, which has no meaningful position to wait out; we want to remember the channel
         # that was on immediately, not after some seconds of viewing
         if playback.source != "pvr_live" and 0 < seconds < Store.ignore_seconds_at_start:
-            Logger.info(f'Not updating resume point as current time ({seconds}) is below Kodi\'s ignoresecondsatstart'
-                        f' setting of {Store.ignore_seconds_at_start}')
+            Logger.debug(f'Not updating resume point as current time ({seconds}) is below Kodi\'s ignoresecondsatstart'
+                         f' setting of {Store.ignore_seconds_at_start}')
             return
-
-        # Short circuits
-
-        # Kodi doing its normal stopping thing
-        if seconds == -2:
-            Logger.info("Not updating Kodi native resume point because the file was stopped normally, so Kodi should do it itself")
-            return
-        # At this point if seconds is < 0, it is -1 meaning end of file/clear resume point
-        if seconds < 0:
-            # zero indicates to JSON-RPC to remove the resume point
-            seconds = 0
 
         # if current time > Kodi's ignorepercentatend setting
         total = playback.totaltime
         if total:
             percent_played = int((seconds * 100) / total)
             if percent_played > (100 - Store.ignore_percent_at_end):
-                Logger.info(f"Not updating resume point as current percent played ({percent_played}) is above Kodi's ignorepercentatend setting of {Store.ignore_percent_at_end}")
+                Logger.debug(f"Not updating resume point as current percent played ({percent_played}) is above Kodi's ignorepercentatend setting of {Store.ignore_percent_at_end}")
                 return
 
         # OK, BELOW HERE, we're probably going to set a resume point
+        playback.resumetime = seconds
+        if playback is Store.current_playback:
+            Store.last_saved_seconds = seconds
 
         # First update our own tracker file (used to resume on next startup) with the full
         # playback details, not just the resume point - so we can rebuild a proper ListItem
         # (title, art, episode/season etc) for Kodi to display when resuming after a restart.
-        Logger.info(f'Setting custom resume seconds to {seconds}')
-        playback.resumetime = seconds
-        with open(Store.file_to_store_playback, 'w', encoding='utf-8') as f:
-            f.write(playback.toJson())
+        if write_tracker and Store.resume_on_startup:
+            Logger.debug(f'Setting custom resume seconds to {seconds}')
+            Store.save_playback(playback)
 
-        # Neither PVR source accepts a library/file resume point via JSON-RPC - Files.SetFileDetails
-        # rejects pvr:// paths outright ("Invalid params"), and there's no VideoLibrary.SetXDetails
-        # equivalent for PVR recordings. Our own tracker file above is what resume_if_was_playing()
-        # actually uses, so this JSON-RPC step is only meaningful for library/file items.
-        if playback.source in ("pvr_live", "pvr_recording"):
+        if not sync_db or not self._can_sync_db(playback):
             return
 
         # Log what we are doing
         if seconds == 0:
-            Logger.info(f'Removing resume point for: {playback.file}, type: {playback.type}, dbid: {playback.dbid}')
+            Logger.debug(f'Removing resume point for: {playback.file}, type: {playback.type}, dbid: {playback.dbid}')
         else:
-            Logger.info(f'Setting resume point for: {playback.file}, type: {playback.type}, dbid: {playback.dbid}, to: {seconds} seconds')
+            Logger.debug(f'Setting resume point for: {playback.file}, type: {playback.type}, dbid: {playback.dbid}, to: {seconds} seconds')
 
         # Determine the JSON-RPC setFooDetails method to use and what the library id name is based of the type of video
         id_name = None
         if playback.dbid and playback.type == 'episode':
             method = 'VideoLibrary.SetEpisodeDetails'
-            get_method = 'VideoLibrary.GetEpisodeDetails'
             id_name = 'episodeid'
         elif playback.dbid and playback.type == 'movie':
             method = 'VideoLibrary.SetMovieDetails'
-            get_method = 'VideoLibrary.GetMovieDetails'
             id_name = 'movieid'
         elif playback.dbid and playback.type == 'musicvideo':
             method = 'VideoLibrary.SetMusicVideoDetails'
-            get_method = 'VideoLibrary.GetMusicVideoDetails'
             id_name = 'musicvideoid'
         else:
-            Logger.info(f'Not a recognised library item (type [{playback.type}], dbid [{playback.dbid}]) - treating as a non-library video')
+            Logger.debug(f'Not a recognised library item (type [{playback.type}], dbid [{playback.dbid}]) - treating as a non-library video')
             method = 'Files.SetFileDetails'
-            get_method = 'Files.GetFileDetails'
 
         json_dict = {
             "jsonrpc": "2.0",
@@ -245,29 +354,13 @@ class KodiPlayer(xbmc.Player):
 
         json_dict['params'] = params
         query = json.dumps(json_dict)
-        send_kodi_json(f'Set resume point for: {playback.file}, type: {playback.type}, dbid: {playback.dbid}, to: {seconds} seconds, total: {total}', query)
+        response = send_kodi_json(f'Set resume point for: {playback.file}, type: {playback.type}, dbid: {playback.dbid}, to: {seconds} seconds, total: {total}', query)
 
-        # For debugging - let's retrieve and log the current resume point to check it was actually set as intended...
-        json_dict = {
-            "jsonrpc": "2.0",
-            "id": "getResumePoint",
-            "method": get_method,
-        }
-        if id_name:
-            params = {
-                id_name: playback.dbid,
-                "properties": ["resume"],
-            }
-        else:
-            params = {
-                "file": playback.file,
-                "media": "video",
-                "properties": ["resume"],
-            }
-
-        json_dict['params'] = params
-        query = json.dumps(json_dict)
-        send_kodi_json(f'Check new resume point & total for: {playback.file}, type: {playback.type}, dbid: {playback.dbid}', query)
+        # Kodi rejects this item outright - don't retry the same doomed call every interval
+        error = response.get('error') if isinstance(response, dict) else None
+        if isinstance(error, dict) and error.get('code') == JSONRPC_INVALID_PARAMS and playback is Store.current_playback:
+            Logger.warning(f'Kodi rejected the resume point for {playback.file} - not storing the resume point in the Kodi library for this playback')
+            Store.db_sync_disabled = True
 
     def resume_if_was_playing(self):
         """
@@ -276,8 +369,7 @@ class KodiPlayer(xbmc.Player):
         If configured and valid resume data are present, rebuilds a proper ListItem (title, artwork,
         episode/season etc) from the persisted playback details and starts it with a StartOffset
         property set to the saved resume point - Kodi applies this directly when opening the file, so
-        there's no separate seek call needed (and so nothing to race against onAVStarted's own periodic
-        save loop). PVR is a special case throughout - both live TV and recordings are started via the
+        there's no separate seek call needed (and so nothing to race against the periodic saves). PVR is a special case throughout - both live TV and recordings are started via the
         PlayMedia(...) builtin rather than Player.play(), since a directly-resolved ListItem never
         routes through Kodi's PVR-aware CPVRGUIActionsPlayback playback path, so Kodi never activates
         a real PVR session (no channel-up/down, no OSD, etc) even though basic playback "works" -
@@ -302,6 +394,8 @@ class KodiPlayer(xbmc.Player):
 
         if not Store.resume_on_startup:
             Logger.info("resume_if_was_playing: 'resume on startup' setting is disabled - not attempting resume")
+            # Never let a record left over from when the setting was enabled be resumed later
+            Store.clear_old_play_details()
             return False
 
         if not os.path.exists(Store.file_to_store_playback):
@@ -353,9 +447,12 @@ class KodiPlayer(xbmc.Player):
 
             # PVR items (live or recorded) can fail to resolve for several seconds after Kodi
             # startup, while the PVR manager is still connecting to the backend and loading
-            # channels/recordings - retry a few times (polling more briefly each time) rather than
-            # giving up on the first attempt. Library/file playback doesn't have this startup race,
-            # so one 10s-wait attempt, as before, is enough for those.
+            # channels/recordings - wait for the channels to load first, then still retry a few
+            # times rather than giving up on the first attempt. Library/file playback doesn't have
+            # this startup race, so one 10s-wait attempt, as before, is enough for those.
+            if is_pvr and not self._wait_for_pvr():
+                Logger.info("resume_if_was_playing: abort requested while waiting for PVR - giving up on resume")
+                return False
             max_attempts = 15 if is_pvr else 1
             wait_iterations = 30 if is_pvr else 100  # 3s per attempt (PVR) vs one 10s wait (VOD)
             started = False
@@ -368,13 +465,12 @@ class KodiPlayer(xbmc.Player):
                     self.play(playback.file, list_item)
 
                 for i in range(wait_iterations):
-                    if Store.kodi_event_monitor.abortRequested():
-                        Logger.info("resume_if_was_playing: abort requested while waiting for playback to start - giving up on resume")
-                        return False
                     if self.isPlayingVideo():
                         started = True
                         break
-                    xbmc.sleep(100)
+                    if Store.kodi_event_monitor.waitForAbort(0.1):
+                        Logger.info("resume_if_was_playing: abort requested while waiting for playback to start - giving up on resume")
+                        return False
 
                 if started:
                     break
@@ -382,7 +478,9 @@ class KodiPlayer(xbmc.Player):
                 if attempt < max_attempts:
                     Logger.info(f"resume_if_was_playing: playback did not start on attempt {attempt}/{max_attempts} "
                                 f"(PVR backend may still be starting up) - retrying shortly")
-                    xbmc.sleep(2000)
+                    if Store.kodi_event_monitor.waitForAbort(2):
+                        Logger.info("resume_if_was_playing: abort requested while waiting to retry - giving up on resume")
+                        return False
 
             if not started:
                 Logger.warning(f"resume_if_was_playing: giving up after {max_attempts} attempt(s) - playback never started")
@@ -406,6 +504,22 @@ class KodiPlayer(xbmc.Player):
             Logger.error(f"resume_if_was_playing: unexpected exception during resume attempt - giving up on resume, but continuing normally: {e}")
             return False
 
+    @staticmethod
+    def _wait_for_pvr():
+        """
+        Wait (up to PVR_READY_TIMEOUT_SECONDS) for the PVR manager to load the PVR channels.
+
+        :return: False if Kodi is shutting down, otherwise True (also on timeout - playback is retried anyway)
+        """
+        deadline = time.monotonic() + PVR_READY_TIMEOUT_SECONDS
+        while not xbmc.getCondVisibility('PVR.HasTVChannels | PVR.HasRadioChannels'):
+            if time.monotonic() >= deadline:
+                Logger.info("resume_if_was_playing: PVR channels still not loaded - trying to resume anyway")
+                return True
+            if Store.kodi_event_monitor.waitForAbort(0.25):
+                return False
+        return True
+
     def get_random_library_video(self):
         """
         Selects a random video file path from the Kodi library.
@@ -417,62 +531,45 @@ class KodiPlayer(xbmc.Player):
             False: If no episodes, movies, or music videos exist in the library.
         """
 
-        # Short circuit if library is empty
-        if not Store.video_types_in_library['episodes'] \
-                and not Store.video_types_in_library['movies'] \
-                and not Store.video_types_in_library['musicvideos']:
-            Logger.warning('No episodes, movies, or music videos exist in the Kodi library. Cannot autoplay a random video.')
-            return False
+        methods = {'episodes': 'GetEpisodes', 'movies': 'GetMovies', 'musicvideos': 'GetMusicVideos'}
 
-        random_int = randint(0, 2)
-        result_type = None
-        method = None
-        if random_int == 0:
-            result_type = 'episodes'
-            method = "GetEpisodes"
-        elif random_int == 1:
-            result_type = 'movies'
-            method = "GetMovies"
-        elif random_int == 2:
-            result_type = 'musicvideos'
-            method = "GetMusicVideos"
+        while True:
+            available_types = [video_type for video_type, present in Store.video_types_in_library.items() if present]
+            # Short circuit if library is empty
+            if not available_types:
+                Logger.warning('No episodes, movies, or music videos exist in the Kodi library. Cannot autoplay a random video.')
+                return False
 
-        # if the randomly chosen type is not in the library, keep randomly trying until we get
-        # a type that is in the library...
-        if not Store.video_types_in_library[result_type]:
-            return self.get_random_library_video()  # get a different one
+            result_type = random.choice(available_types)
+            Logger.info(f'Getting a random video from: {result_type}')
 
-        Logger.info(f'Getting a random video from: {result_type}')
+            query = {
+                    "jsonrpc": "2.0",
+                    "id": "randomLibraryVideo",
+                    "method": "VideoLibrary." + methods[result_type],
+                    "params": {
+                        "limits": {
+                            "end": 1
+                        },
+                        "sort": {
+                            "method": "random"
+                        },
+                        "properties": [
+                            "file"
+                        ]
+                    }
+            }
 
-        query = {
-                "jsonrpc": "2.0",
-                "id": "randomLibraryVideo",
-                "method": "VideoLibrary." + method,
-                "params": {
-                    "limits": {
-                        "end": 1
-                    },
-                    "sort": {
-                        "method": "random"
-                    },
-                    "properties": [
-                        "file"
-                    ]
-                }
-        }
+            json_response = send_kodi_json(f'Get a random video from: {result_type}', query)
+            result = json_response.get('result') if json_response else None
 
-        json_response = send_kodi_json(f'Get a random video from: {result_type}', query)
-        result = json_response.get('result') if json_response else None
+            # found a video!
+            if result and result.get('limits', {}).get('total', 0) > 0:
+                return result[result_type][0]['file']
 
-        # found a video!
-        if result and result.get('limits', {}).get('total', 0) > 0:
-            Store.video_types_in_library[result_type] = True
-            return result[result_type][0]['file']
-        # no videos of this type
-        else:
+            # no videos of this type - try one of the remaining types
             Logger.info("There are no " + result_type + " in the library")
             Store.video_types_in_library[result_type] = False
-            return self.get_random_library_video()
 
     def autoplay_random_if_enabled(self):
         """

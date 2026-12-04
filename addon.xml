@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<addon id="script.service.playbackresumer" name="Playback Resumer" version="2.2.0.1" provider-name="bossanova808, bradvido88">
+<addon id="script.service.playbackresumer" name="Playback Resumer" version="2.2.0.2" provider-name="bossanova808, bradvido88">
   <requires>
     <import addon="xbmc.python" version="3.0.0"/>
     <import addon="script.module.bossanova808" version="1.0.3"/>
@@ -24,7 +24,17 @@
     <source>https://github.com/bossanova808/script.service.playbackresumer</source>
     <forum>https://forum.kodi.tv/showthread.php?tid=355383</forum>
     <email>bossanova808@gmail.com</email>
-    <news>v2.2.0.1
+    <news>v2.2.0.2
+- Save resume points with much less work: nothing is written while paused or when the position has not changed, a burst of seeks is saved once, and saving pauses near the end of a video
+- Live TV stores the channel once when the channel starts, instead of every save interval
+- Music playback no longer removes the stored video to resume after a crash
+- The stored playback for resume on startup is only written while that setting is on, and is replaced safely so a crash cannot corrupt the stored playback
+- Fix the excluded path settings, which had no effect
+- Stop storing resume points for non-library streams (http, plugin, upnp and similar) in the video database, and stop retrying items Kodi rejects
+- Resuming live TV or a recording on startup waits for the PVR channels to load before starting playback
+- Fewer log lines at normal log level
+
+v2.2.0.1
 - Publish this version from the Primez add-on repository, so Primez fixes reach Kodi through updates
 - Fix a Python error when playback stops before a non-video item finishes starting
 

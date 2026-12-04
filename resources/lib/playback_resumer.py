@@ -1,4 +1,3 @@
-import xbmc
 # noinspection PyPackages
 from .monitor import KodiEventMonitor
 # noinspection PyPackages
@@ -17,23 +16,32 @@ def run():
     - Starts the logger and creates the global Store.
     - Instantiates and stores Kodi event monitor and player objects.
     - Attempts to resume previous playback; if nothing resumed and no video is playing, triggers autoplay when enabled.
-    - Enters a loop that waits for an abort request and exits when one is detected.
-    - Stops the logger before returning.
+    - Runs the player's scheduled work (periodic resume point saves, deferred end handling) until an abort is requested.
+    - Releases the monitor and player and stops the logger before returning.
     """
     Logger.start()
     # load settings and create the store for our globals
     Store()
-    Store.kodi_event_monitor = KodiEventMonitor(xbmc.Monitor)
-    Store.kodi_player = KodiPlayer(xbmc.Player)
+    Store.kodi_event_monitor = KodiEventMonitor()
+    Store.kodi_player = KodiPlayer()
 
-    resumed_playback = Store.kodi_player.resume_if_was_playing()
-    if not resumed_playback and not Store.kodi_player.isPlayingVideo():
-        Store.kodi_player.autoplay_random_if_enabled()
+    try:
+        resumed_playback = Store.kodi_player.resume_if_was_playing()
+        if not resumed_playback and not Store.kodi_player.isPlayingVideo():
+            Store.kodi_player.autoplay_random_if_enabled()
 
-    while not Store.kodi_event_monitor.abortRequested():
-        if Store.kodi_event_monitor.waitForAbort(1):
-            Logger.debug('onAbortRequested')
-            # Abort was requested while waiting. We should exit
-            break
-
-    Logger.stop()
+        while not Store.kodi_event_monitor.abortRequested():
+            try:
+                timeout = Store.kodi_player.run_scheduled_work()
+            except Exception as e:
+                # One failed save must not stop resume points being saved for the rest of the session
+                Logger.error(f'Error in scheduled playback work: {e}')
+                timeout = 1
+            # Player callbacks run during this wait
+            if Store.kodi_event_monitor.waitForAbort(timeout):
+                Logger.debug('onAbortRequested')
+                break
+    finally:
+        Store.kodi_player = None
+        Store.kodi_event_monitor = None
+        Logger.stop()

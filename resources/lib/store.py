@@ -1,4 +1,5 @@
 import os
+import time
 import xml.etree.ElementTree as ElementTree
 
 import xbmcvfs
@@ -15,18 +16,33 @@ class Store:
 
     # Static class variables, referred to by Store.whatever
     # https://docs.python.org/3/faq/programming.html#how-do-i-create-static-class-data-and-static-class-methods
-    save_interval_seconds = 30
+    save_interval_seconds = 20
     ignore_seconds_at_start = 180
     ignore_percent_at_end = 8
     resume_on_startup = False
     autoplay_random = False
     kodi_event_monitor = None
-    player_monitor = None
+    kodi_player = None
 
-    # The currently playing item, as detected by bossanova808.playback.Playback
+    # Exclusion settings, cached when the settings are loaded
+    exclude_live_tv = False
+    exclude_http = False
+    exclude_paths = ()
+
+    # Raised by every player callback, so scheduled work can tell that the playback state changed meanwhile
+    playback_generation = 0
+
+    # The currently playing (tracked) item, as detected by bossanova808.playback.Playback
     current_playback = None
-    # if the video was paused, at what time was it paused?
-    paused_time = None
+    # Per-playback session state - see reset_session()
+    is_paused = False
+    last_saved_seconds = None
+    db_sync_disabled = False
+    # Main loop schedule (time.monotonic() deadlines, None = nothing scheduled)
+    next_save_at = None
+    seek_deadline = None
+    # A playback that ended normally, waiting for the main loop to clear the playback's resume point
+    pending_end = None
 
     # Is this type of video in the library?  These start as true and are set to false if later not found.
     video_types_in_library = {'episodes': True, 'movies': True, 'musicvideos': True}
@@ -46,6 +62,7 @@ class Store:
 
         # One file to persistently track the current playback (path, metadata, resume point)
         Store.file_to_store_playback = os.path.join(PROFILE, "playback.json")
+        Store.file_to_store_playback_tmp = os.path.join(PROFILE, "playback.json.tmp")
 
         # Have to read this in ourselves as there appears to be no plugin function to access it...
         advancedsettings_file = xbmcvfs.translatePath("special://profile/advancedsettings.xml")
@@ -70,16 +87,51 @@ class Store:
         Logger.info(f"Using ignoresecondsatstart: {Store.ignore_seconds_at_start}, ignorepercentatend: {Store.ignore_percent_at_end}")
 
     @staticmethod
+    def reset_session():
+        """
+        Forget the current playback session and everything scheduled for the session.
+        A pending end (see Store.pending_end) belongs to a finished session and is kept.
+        """
+        Store.current_playback = None
+        Store.is_paused = False
+        Store.last_saved_seconds = None
+        Store.db_sync_disabled = False
+        Store.next_save_at = None
+        Store.seek_deadline = None
+
+    @staticmethod
+    def request_save_now():
+        """
+        Make the main loop save the current playback on the next main loop tick, even if the position is unchanged
+        """
+        if Store.current_playback:
+            Store.last_saved_seconds = None
+            Store.next_save_at = time.monotonic()
+
+    @staticmethod
     def clear_old_play_details():
         """
-        As soon as a new file is played, clear out all old references to anything that was being stored as the currently playing file
-        :return:
+        Remove the stored playback (used to resume on startup), e.g. when a new video is tracked
         """
-        Logger.info("New playback - clearing legacy now playing details")
-        Store.current_playback = None
-        Store.paused_time = None
-        if os.path.exists(Store.file_to_store_playback):
+        Logger.debug("Removing stored playback details")
+        try:
             os.remove(Store.file_to_store_playback)
+        except FileNotFoundError:
+            pass
+
+    @staticmethod
+    def save_playback(playback):
+        """
+        Atomically replace the stored playback, so a crash mid-write never leaves a truncated playback.json
+
+        :param playback: the Playback to store
+        """
+        try:
+            with open(Store.file_to_store_playback_tmp, 'w', encoding='utf-8') as f:
+                f.write(playback.toJson())
+            os.replace(Store.file_to_store_playback_tmp, Store.file_to_store_playback)
+        except OSError as e:
+            Logger.error(f"Could not store playback details in {Store.file_to_store_playback}: {e}")
 
     @staticmethod
     def load_config_from_settings():
@@ -89,9 +141,19 @@ class Store:
         """
         Logger.info("Loading configuration")
 
-        Store.save_interval_seconds = int(float(get_setting("saveintervalsecs") or 30))
-        Store.resume_on_startup = get_setting_as_bool("resumeonstartup")
-        Store.autoplay_random = get_setting_as_bool("autoplayrandom")
+        Store.save_interval_seconds = int(float(get_setting("saveintervalsecs") or 20))
+        Store.resume_on_startup = bool(get_setting_as_bool("resumeonstartup"))
+        Store.autoplay_random = bool(get_setting_as_bool("autoplayrandom"))
+        Store.exclude_live_tv = bool(get_setting_as_bool('ExcludeLiveTV'))
+        Store.exclude_http = bool(get_setting_as_bool('ExcludeHTTP'))
+        exclude_paths = []
+        for option_id, path_id in (('ExcludePathOption', 'ExcludePath'),
+                                   ('ExcludePathOption2', 'ExcludePath2'),
+                                   ('ExcludePathOption3', 'ExcludePath3')):
+            exclude_path = get_setting(path_id)
+            if exclude_path and get_setting_as_bool(option_id):
+                exclude_paths.append(exclude_path)
+        Store.exclude_paths = tuple(exclude_paths)
         Store.log_configuration()
 
     @staticmethod
@@ -99,6 +161,7 @@ class Store:
         Logger.info(f'Will save a resume point every {Store.save_interval_seconds} seconds')
         Logger.info(f'Resume on startup: {Store.resume_on_startup}')
         Logger.info(f'Autoplay random video: {Store.autoplay_random}')
+        Logger.info(f'Exclude live TV: {Store.exclude_live_tv}, exclude HTTP/S: {Store.exclude_http}, excluded paths: {list(Store.exclude_paths)}')
 
     @staticmethod
     def is_excluded(full_path):
@@ -112,32 +175,20 @@ class Store:
         if not full_path:
             return True
 
-        Logger.info(f'Store.isExcluded(): Checking exclusion settings for [{full_path}]')
+        Logger.debug(f'Store.isExcluded(): Checking exclusion settings for [{full_path}]')
 
-        if (full_path.find("pvr://") > -1) and get_setting_as_bool('ExcludeLiveTV'):
+        scheme = full_path[:8].lower()
+        if Store.exclude_live_tv and scheme.startswith('pvr://'):
             Logger.info('Store.isExcluded(): Video is PVR (Live TV), which is currently set as an excluded source.')
             return True
 
-        if (full_path.find("http://") > -1 or full_path.find("https://") > -1) and get_setting_as_bool('ExcludeHTTP'):
+        if Store.exclude_http and scheme.startswith(('http://', 'https://')):
             Logger.info("Store.isExcluded(): Video is from an HTTP/S source, which is currently set as an excluded source.")
             return True
 
-        exclude_path = get_setting('exclude_path')
-        if exclude_path and get_setting_as_bool('ExcludePathOption'):
-            if full_path.find(exclude_path) > -1:
-                Logger.info(f'Store.isExcluded(): Video is playing from [{exclude_path}], which is set as excluded path 1.')
-                return True
-
-        exclude_path2 = get_setting('exclude_path2')
-        if exclude_path2 and get_setting_as_bool('ExcludePathOption2'):
-            if full_path.find(exclude_path2) > -1:
-                Logger.info(f'Store.isExcluded(): Video is playing from [{exclude_path2}], which is set as excluded path 2.')
-                return True
-
-        exclude_path3 = get_setting('exclude_path3')
-        if exclude_path3 and get_setting_as_bool('ExcludePathOption3'):
-            if full_path.find(exclude_path3) > -1:
-                Logger.info(f'Store.isExcluded(): Video is playing from [{exclude_path3}], which is set as excluded path 3.')
+        for exclude_path in Store.exclude_paths:
+            if exclude_path in full_path:
+                Logger.info(f'Store.isExcluded(): Video is playing from [{exclude_path}], which is set as an excluded path.')
                 return True
 
         return False
