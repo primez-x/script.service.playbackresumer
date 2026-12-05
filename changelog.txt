@@ -1,3 +1,22 @@
+v2.2.0.3 (2026-12-04)
+- Fix resume points not being saved for videos played from a network (http, https or UPnP) source
+- Fix live TV not being remembered for restart when the channel starts near the end of the reported length
+- Keep saving resume points after a single save fails
+
+v2.2.0.2 (2026-12-04)
+- Save resume points with much less work: nothing is written while paused or when the position has not changed, a burst of seeks is saved once, and saving pauses near the end of a video
+- Live TV stores the channel once when the channel starts, instead of every save interval
+- Music playback no longer removes the stored video to resume after a crash
+- The stored playback for resume on startup is only written while that setting is on, and is replaced safely so a crash cannot corrupt the stored playback
+- Fix the excluded path settings, which had no effect
+- Stop storing resume points for non-library streams (http, plugin, upnp and similar) in the video database, and stop retrying items Kodi rejects
+- Resuming live TV or a recording on startup waits for the PVR channels to load before starting playback
+- Fewer log lines at normal log level
+
+v2.2.0.1 (2026-10-16)
+- Publish this version from the Primez add-on repository, so Primez fixes reach Kodi through updates
+- Fix a Python error when playback stops before a non-video item finishes starting
+
 v2.2.0 (2026-08-09)
 - Major internal rewrite: playback tracking and resume now use the shared Playback class from script.module.bossanova808
 - Startup resume now uses Kodi's own StartOffset/PlayMedia resume mechanism instead of a manual seek after playback starts, fixing a range of resume-reliability issues

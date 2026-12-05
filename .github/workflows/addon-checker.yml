@@ -2,26 +2,35 @@ name: Kodi Addon Check (Custom)
 
 on: [push, pull_request]
 
+permissions:
+  contents: read
+
 jobs:
   kodi-addon-checker:
-    runs-on: ubuntu-latest
+    name: Add-on checker (${{ matrix.kodi-branch }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        kodi-branch: [matrix, omega]
     steps:
-    - uses: actions/checkout@v4
-    
-    - name: Set up Python 3.8
-      uses: actions/setup-python@v4
+    - uses: actions/checkout@v7
+
+    - name: Set up Python 3.12
+      uses: actions/setup-python@v7
       with:
-        python-version: '3.8'
-    
+        python-version: '3.12'
+
     - name: Install kodi-addon-checker
       run: |
-        pip install kodi-addon-checker
+        python -m pip install --upgrade pip
+        python -m pip install kodi-addon-checker
 
-    - name: Export addon files via git archive (matches what actually gets submitted - respects .gitattributes export-ignore)
+    - name: Export add-on package (respects .gitattributes export-ignore)
+      shell: bash
       run: |
-        mkdir -p export/${{ github.event.repository.name }}
-        git archive HEAD | tar -x -C export/${{ github.event.repository.name }}
+        mkdir -p "$RUNNER_TEMP/package/${{ github.event.repository.name }}"
+        git archive HEAD | tar -x -C "$RUNNER_TEMP/package/${{ github.event.repository.name }}"
 
-    - name: Run addon checker
-      run: |
-        kodi-addon-checker --branch matrix export/${{ github.event.repository.name }}
+    - name: Run kodi-addon-checker
+      run: kodi-addon-checker --branch=${{ matrix.kodi-branch }} "$RUNNER_TEMP/package/${{ github.event.repository.name }}/"

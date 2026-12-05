@@ -23,7 +23,7 @@ PVR_READY_TIMEOUT_SECONDS = 20
 # JSON-RPC error code Kodi returns when Kodi rejects a Set*Details call outright
 JSONRPC_INVALID_PARAMS = -32602
 # Non-library streams with these schemes are transient - storing a resume point for them only bloats MyVideos*.db
-TRANSIENT_SCHEMES = ('http://', 'https://', 'rtsp://', 'rtmp://', 'udp://', 'rtp://', 'mms://', 'plugin://', 'upnp://')
+TRANSIENT_SCHEMES = ('rtsp://', 'rtmp://', 'udp://', 'rtp://', 'mms://', 'plugin://')
 
 
 class KodiPlayer(xbmc.Player):
@@ -152,7 +152,13 @@ class KodiPlayer(xbmc.Player):
 
         if Store.next_save_at is not None and now >= Store.next_save_at:
             Store.next_save_at = None
-            self._save_position(after_seek=False)
+            try:
+                self._save_position(after_seek=False)
+            except Exception:
+                # A failed save must not end the periodic saves
+                if Store.next_save_at is None and not Store.is_paused:
+                    Store.next_save_at = now + Store.save_interval_seconds
+                raise
 
         timeout = IDLE_WAIT_SECONDS
         for deadline in (Store.seek_deadline, Store.next_save_at):
@@ -287,7 +293,7 @@ class KodiPlayer(xbmc.Player):
 
         # if current time > Kodi's ignorepercentatend setting
         total = playback.totaltime
-        if total:
+        if total and playback.source != "pvr_live":
             percent_played = int((seconds * 100) / total)
             if percent_played > (100 - Store.ignore_percent_at_end):
                 Logger.debug(f"Not updating resume point as current percent played ({percent_played}) is above Kodi's ignorepercentatend setting of {Store.ignore_percent_at_end}")

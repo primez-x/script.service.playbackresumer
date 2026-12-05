@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<addon id="script.service.playbackresumer" name="Playback Resumer" version="2.2.0.2" provider-name="bossanova808, bradvido88">
+<addon id="script.service.playbackresumer" name="Playback Resumer" version="2.2.0.3" provider-name="bossanova808, bradvido88">
   <requires>
     <import addon="xbmc.python" version="3.0.0"/>
     <import addon="script.module.bossanova808" version="1.0.3"/>
@@ -24,7 +24,12 @@
     <source>https://github.com/bossanova808/script.service.playbackresumer</source>
     <forum>https://forum.kodi.tv/showthread.php?tid=355383</forum>
     <email>bossanova808@gmail.com</email>
-    <news>v2.2.0.2
+    <news>v2.2.0.3
+- Fix resume points not being saved for videos played from a network (http, https or UPnP) source
+- Fix live TV not being remembered for restart when the channel starts near the end of the reported length
+- Keep saving resume points after a single save fails
+
+v2.2.0.2
 - Save resume points with much less work: nothing is written while paused or when the position has not changed, a burst of seeks is saved once, and saving pauses near the end of a video
 - Live TV stores the channel once when the channel starts, instead of every save interval
 - Music playback no longer removes the stored video to resume after a crash
@@ -33,17 +38,6 @@
 - Stop storing resume points for non-library streams (http, plugin, upnp and similar) in the video database, and stop retrying items Kodi rejects
 - Resuming live TV or a recording on startup waits for the PVR channels to load before starting playback
 - Fewer log lines at normal log level
-
-v2.2.0.1
-- Publish this version from the Primez add-on repository, so Primez fixes reach Kodi through updates
-- Fix a Python error when playback stops before a non-video item finishes starting
-
-v2.2.0
-- Major internal rewrite: playback tracking and resume now use the shared Playback class from script.module.bossanova808
-- Startup resume now uses Kodi's own StartOffset/PlayMedia resume mechanism instead of a manual seek after playback starts, fixing a range of resume-reliability issues
-- Added proper support for resuming PVR live TV (retunes the channel) and PVR recordings (resumes from Kodi/the PVR backend's own tracked position) on startup, both with correct channel/playback controls
-- Resume notifications now show a timestamp, distinguish live TV/recordings from other video, note that retuning live TV may take a few seconds, and show the item's artwork like Switchback's do
-- Requires script.module.bossanova808 1.0.3
     </news>
     <assets>
       <icon>icon.png</icon>

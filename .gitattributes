@@ -4,5 +4,7 @@
 .gitattributes export-ignore
 .github export-ignore
 .coderabbit.yaml export-ignore
+.githooks export-ignore
+.primez-publish.json export-ignore
 *.pyc export-ignore
 *.pyo export-ignore
