@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<addon id="script.service.playbackresumer" name="Playback Resumer" version="2.2.0.3" provider-name="bossanova808, bradvido88">
+<addon id="script.service.playbackresumer" name="Playback Resumer" version="2.2.1.1" provider-name="bossanova808, bradvido88">
   <requires>
     <import addon="xbmc.python" version="3.0.0"/>
     <import addon="script.module.bossanova808" version="1.0.3"/>
@@ -24,20 +24,14 @@
     <source>https://github.com/bossanova808/script.service.playbackresumer</source>
     <forum>https://forum.kodi.tv/showthread.php?tid=355383</forum>
     <email>bossanova808@gmail.com</email>
-    <news>v2.2.0.3
+    <news>v2.2.1.1
+- Based on Playback Resumer 2.2.1 from the official repository, with all Primez fixes kept, so this version replaces the official 2.2.1 on update
+- Adds the upstream tests for playback that stops while it starts
+
+v2.2.0.3
 - Fix resume points not being saved for videos played from a network (http, https or UPnP) source
 - Fix live TV not being remembered for restart when the channel starts near the end of the reported length
 - Keep saving resume points after a single save fails
-
-v2.2.0.2
-- Save resume points with much less work: nothing is written while paused or when the position has not changed, a burst of seeks is saved once, and saving pauses near the end of a video
-- Live TV stores the channel once when the channel starts, instead of every save interval
-- Music playback no longer removes the stored video to resume after a crash
-- The stored playback for resume on startup is only written while that setting is on, and is replaced safely so a crash cannot corrupt the stored playback
-- Fix the excluded path settings, which had no effect
-- Stop storing resume points for non-library streams (http, plugin, upnp and similar) in the video database, and stop retrying items Kodi rejects
-- Resuming live TV or a recording on startup waits for the PVR channels to load before starting playback
-- Fewer log lines at normal log level
     </news>
     <assets>
       <icon>icon.png</icon>

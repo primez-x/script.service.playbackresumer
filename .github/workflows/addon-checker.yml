@@ -21,6 +21,9 @@ jobs:
       with:
         python-version: '3.12'
 
+    - name: Run playback callback tests
+      run: python3 -m unittest discover -s tests -v
+
     - name: Install kodi-addon-checker
       run: |
         python -m pip install --upgrade pip

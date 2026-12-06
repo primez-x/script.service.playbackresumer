@@ -1,3 +1,7 @@
+v2.2.1.1 (2026-12-06)
+- Based on Playback Resumer 2.2.1 from the official repository, with all Primez fixes kept, so this version replaces the official 2.2.1 on update
+- Adds the upstream tests for playback that stops while it starts
+
 v2.2.0.3 (2026-12-04)
 - Fix resume points not being saved for videos played from a network (http, https or UPnP) source
 - Fix live TV not being remembered for restart when the channel starts near the end of the reported length
@@ -12,6 +16,10 @@ v2.2.0.2 (2026-12-04)
 - Stop storing resume points for non-library streams (http, plugin, upnp and similar) in the video database, and stop retrying items Kodi rejects
 - Resuming live TV or a recording on startup waits for the PVR channels to load before starting playback
 - Fewer log lines at normal log level
+
+v2.2.1 (2026-10-18)
+- Fix a Python traceback in the log when playback stops just as it starts, or Kodi is shutting down, by no longer reading the playing file when nothing is playing (thanks @primez-x!)
+- Add unit tests for the playback start callback (run in CI)
 
 v2.2.0.1 (2026-10-16)
 - Publish this version from the Primez add-on repository, so Primez fixes reach Kodi through updates
