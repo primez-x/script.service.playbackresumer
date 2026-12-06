@@ -6,6 +6,5 @@
 .coderabbit.yaml export-ignore
 .githooks export-ignore
 .primez-publish.json export-ignore
-tests export-ignore
 *.pyc export-ignore
 *.pyo export-ignore
